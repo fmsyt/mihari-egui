@@ -1,0 +1,532 @@
+use std::{
+    collections::VecDeque,
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
+
+use crate::{
+    config::{Config, Storage},
+    resource::{
+        measure_cpu_state, measure_memory_state, measure_swap_state, CPUState, MemoryState,
+        SwapState,
+    },
+};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use palette::{Clamp, FromColor, Oklch, Srgb};
+use sysinfo::{MemoryRefreshKind, RefreshKind};
+
+const HISTORY_LENGTH: usize = 60;
+
+struct Sample {
+    cpu: Vec<CPUState>,
+    memory: MemoryState,
+    swap: SwapState,
+}
+
+struct History {
+    lines: Vec<VecDeque<f32>>,
+}
+
+impl History {
+    fn new(line_count: usize) -> Self {
+        Self {
+            lines: (0..line_count)
+                .map(|_| VecDeque::from(vec![0.0; HISTORY_LENGTH]))
+                .collect(),
+        }
+    }
+
+    fn push(&mut self, values: impl IntoIterator<Item = f32>) {
+        for (index, value) in values.into_iter().enumerate() {
+            if self.lines.len() <= index {
+                self.lines.push(VecDeque::from(vec![0.0; HISTORY_LENGTH]));
+            }
+            self.lines[index].pop_front();
+            self.lines[index].push_back(value.clamp(0.0, 100.0));
+        }
+    }
+}
+
+pub struct MihariApp {
+    config: Config,
+    config_path: PathBuf,
+    rx: Receiver<Sample>,
+    running: Arc<AtomicBool>,
+    cpu: History,
+    memory: History,
+    swap: History,
+    current: Option<Sample>,
+}
+
+impl MihariApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, config: Config, config_path: PathBuf) -> Self {
+        install_japanese_font(&cc.egui_ctx);
+        apply_theme(&cc.egui_ctx, config.window.theme.as_deref());
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let running = Arc::new(AtomicBool::new(true));
+        let worker_running = running.clone();
+        let interval = config.monitor.update_interval.max(100);
+        let cpu_count = thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+
+        thread::spawn(move || {
+            while worker_running.load(Ordering::Relaxed) {
+                let cpu = match measure_cpu_state(interval) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        eprintln!("Failed to measure CPU: {error}");
+                        thread::sleep(Duration::from_millis(interval));
+                        continue;
+                    }
+                };
+                let mut system = sysinfo::System::new_with_specifics(
+                    RefreshKind::new().with_memory(MemoryRefreshKind::everything()),
+                );
+                system.refresh_memory();
+                let sample = Sample {
+                    cpu,
+                    memory: measure_memory_state(&system),
+                    swap: measure_swap_state(&system),
+                };
+                if tx.send(sample).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            config,
+            config_path,
+            rx,
+            running,
+            cpu: History::new(cpu_count),
+            memory: History::new(1),
+            swap: History::new(1),
+            current: None,
+        }
+    }
+
+    fn receive_samples(&mut self) {
+        while let Ok(sample) = self.rx.try_recv() {
+            self.cpu
+                .push(sample.cpu.iter().map(|cpu| (1.0 - cpu.idle) * 100.0));
+            self.memory
+                .push([percentage(sample.memory.used, sample.memory.total)]);
+            self.swap
+                .push([percentage(sample.swap.used, sample.swap.total)]);
+            self.current = Some(sample);
+        }
+    }
+
+    fn save_config(&self) {
+        if let Err(error) = self.config.save(self.config_path.clone()) {
+            eprintln!("Failed to save config: {error}");
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.menu_button("テーマ", |ui| {
+            for (label, value) in [
+                ("システム", None),
+                ("ライト", Some("light")),
+                ("ダーク", Some("dark")),
+            ] {
+                if ui
+                    .selectable_label(self.config.window.theme.as_deref() == value, label)
+                    .clicked()
+                {
+                    self.config.window.theme = value.map(str::to_owned);
+                    apply_theme(ctx, value);
+                    self.save_config();
+                    ui.close_menu();
+                }
+            }
+        });
+
+        if ui
+            .checkbox(&mut self.config.window.always_on_top, "常に手前に表示")
+            .changed()
+        {
+            let level = if self.config.window.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            self.save_config();
+        }
+
+        if ui
+            .checkbox(&mut self.config.window.decoration, "ウィンドウ枠")
+            .changed()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
+                self.config.window.decoration,
+            ));
+            self.save_config();
+        }
+
+        ui.separator();
+
+        if ui.button("終了").clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for MihariApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.receive_samples();
+        ctx.request_repaint_after(Duration::from_millis(100));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
+            .show(ctx, |ui| {
+                #[cfg(target_os = "windows")]
+                let response = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("window-drag"),
+                    Sense::click_and_drag(),
+                );
+                #[cfg(not(target_os = "windows"))]
+                let response =
+                    ui.interact(ui.max_rect(), ui.id().with("window-drag"), Sense::click());
+
+                #[cfg(target_os = "windows")]
+                let should_start_drag = response.drag_started_by(egui::PointerButton::Primary);
+                #[cfg(not(target_os = "windows"))]
+                let should_start_drag = ctx
+                    .input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
+                    && ctx.rect_contains_pointer(ui.layer_id(), ui.max_rect());
+
+                if should_start_drag {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                response.context_menu(|ui| self.context_menu(ui, ctx));
+
+                let rows = usize::from(self.config.monitor.resource.cpu.show)
+                    + usize::from(self.config.monitor.resource.memory.show)
+                    + usize::from(self.config.monitor.resource.swap.show);
+                if rows == 0 {
+                    return;
+                }
+                let gap = 4.0;
+                let height =
+                    (ui.available_height() - gap * rows.saturating_sub(1) as f32) / rows as f32;
+
+                if self.config.monitor.resource.cpu.show {
+                    let value = self.current.as_ref().and_then(|s| {
+                        (!s.cpu.is_empty()).then(|| {
+                            s.cpu.iter().map(|v| (1.0 - v.idle) * 100.0).sum::<f32>()
+                                / s.cpu.len() as f32
+                        })
+                    });
+
+                    let tooltip = self.current.as_ref().and_then(|s| cpu_tooltip(&s.cpu));
+                    monitor_row(
+                        ui,
+                        self.config
+                            .monitor
+                            .resource
+                            .cpu
+                            .label
+                            .as_deref()
+                            .unwrap_or("CPU"),
+                        value,
+                        tooltip,
+                        &self.cpu,
+                        height,
+                    );
+                    ui.add_space(gap);
+                }
+                if self.config.monitor.resource.memory.show {
+                    let value = self
+                        .current
+                        .as_ref()
+                        .map(|s| percentage(s.memory.used, s.memory.total));
+
+                    let tooltip = self
+                        .current
+                        .as_ref()
+                        .map(|s| bytes_tooltip(s.memory.used, s.memory.total));
+
+                    monitor_row(
+                        ui,
+                        self.config
+                            .monitor
+                            .resource
+                            .memory
+                            .label
+                            .as_deref()
+                            .unwrap_or("Mem"),
+                        value,
+                        tooltip,
+                        &self.memory,
+                        height,
+                    );
+                    ui.add_space(gap);
+                }
+                if self.config.monitor.resource.swap.show {
+                    let value = self
+                        .current
+                        .as_ref()
+                        .map(|s| percentage(s.swap.used, s.swap.total));
+
+                    let tooltip = self
+                        .current
+                        .as_ref()
+                        .map(|s| bytes_tooltip(s.swap.used, s.swap.total));
+
+                    monitor_row(
+                        ui,
+                        self.config
+                            .monitor
+                            .resource
+                            .swap
+                            .label
+                            .as_deref()
+                            .unwrap_or("Swap"),
+                        value,
+                        tooltip,
+                        &self.swap,
+                        height,
+                    );
+                }
+            });
+    }
+}
+
+impl Drop for MihariApp {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+fn monitor_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: Option<f32>,
+    tooltip: Option<String>,
+    history: &History,
+    height: f32,
+) {
+    let row = ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            panel(ui, Vec2::new(48.0, height), |ui| {
+                ui.small(label);
+            });
+            ui.add_space(4.0);
+            panel(ui, Vec2::new(48.0, height), |ui| {
+                ui.small(value.map(|v| format!("{v:.0}%")).unwrap_or_default());
+            });
+            ui.add_space(4.0);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+            draw_chart(ui, rect, history);
+        },
+    );
+    if let Some(text) = tooltip {
+        if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+            if row.response.rect.contains(pointer) {
+                egui::Area::new(ui.id().with(("monitor-tooltip", label)))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(pointer + Vec2::new(12.0, 12.0))
+                    .interactable(false)
+                    .constrain(true)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.label(text);
+                        });
+                    });
+            }
+        }
+    }
+}
+
+fn panel(ui: &mut egui::Ui, size: Vec2, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink(8.0))
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        add,
+    );
+    response
+}
+
+fn draw_chart(ui: &egui::Ui, rect: Rect, history: &History) {
+    ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
+    let grid = ui
+        .visuals()
+        .widgets
+        .noninteractive
+        .bg_stroke
+        .color
+        .gamma_multiply(0.55);
+    for i in 1..4 {
+        let x = egui::lerp(rect.x_range(), i as f32 / 4.0);
+        let y = egui::lerp(rect.y_range(), i as f32 / 4.0);
+        ui.painter().line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0_f32, grid),
+        );
+        ui.painter().line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, grid),
+        );
+    }
+    for (index, values) in history.lines.iter().enumerate() {
+        if values.len() < 2 {
+            continue;
+        }
+        let color = color_for(index, history.lines.len());
+        let points: Vec<Pos2> = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                Pos2::new(
+                    egui::lerp(rect.x_range(), i as f32 / (values.len() - 1) as f32),
+                    egui::lerp(rect.y_range(), 1.0 - value / 100.0),
+                )
+            })
+            .collect();
+        let mut area = egui::Mesh::default();
+        let fill = color.gamma_multiply(0.18);
+        for point in &points {
+            area.colored_vertex(*point, fill);
+            area.colored_vertex(Pos2::new(point.x, rect.bottom()), fill);
+        }
+        for i in 0..points.len() - 1 {
+            let top_left = (i * 2) as u32;
+            let bottom_left = top_left + 1;
+            let top_right = top_left + 2;
+            let bottom_right = top_left + 3;
+            area.add_triangle(top_left, bottom_left, top_right);
+            area.add_triangle(top_right, bottom_left, bottom_right);
+        }
+        ui.painter().add(egui::Shape::mesh(area));
+        ui.painter()
+            .add(egui::Shape::line(points, Stroke::new(1.3_f32, color)));
+    }
+}
+
+fn color_for(index: usize, total: usize) -> Color32 {
+    let hue = index as f32 / total.max(1) as f32 * 360.0;
+    let rgb = Srgb::from_color(Oklch::new(0.72, 0.16, hue)).clamp();
+
+    Color32::from_rgb(
+        (rgb.red * 255.0).round() as u8,
+        (rgb.green * 255.0).round() as u8,
+        (rgb.blue * 255.0).round() as u8,
+    )
+}
+fn percentage(used: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        used as f32 / total as f32 * 100.0
+    }
+}
+fn cpu_tooltip(values: &[CPUState]) -> Option<String> {
+    if values.is_empty() {
+        return None;
+    }
+    let n = values.len() as f32;
+    let sum = values.iter().fold(CPUState::default(), |mut s, v| {
+        s.system += v.system;
+        s.user += v.user;
+        s.nice += v.nice;
+        s.idle += v.idle;
+        s.interrupt += v.interrupt;
+        s
+    });
+    Some(format!(
+        "System: {:.2}%\nUser: {:.2}%\nNice: {:.2}%\nIdle: {:.2}%\nInterrupt: {:.2}%",
+        sum.system * 100.0 / n,
+        sum.user * 100.0 / n,
+        sum.nice * 100.0 / n,
+        sum.idle * 100.0 / n,
+        sum.interrupt * 100.0 / n
+    ))
+}
+fn bytes_tooltip(used: u64, total: u64) -> String {
+    format!(
+        "Total: {}\nUsed: {}",
+        format_bytes(total),
+        format_bytes(used)
+    )
+}
+fn format_bytes(value: u64) -> String {
+    const U: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let mut n = value as f64;
+    let mut i = 0;
+    while n >= 1024.0 && i < U.len() - 1 {
+        n /= 1024.0;
+        i += 1;
+    }
+    format!("{n:.1} {}", U[i])
+}
+fn apply_theme(ctx: &egui::Context, theme: Option<&str>) {
+    match theme {
+        Some("light") => ctx.set_visuals(egui::Visuals::light()),
+        Some("dark") => ctx.set_visuals(egui::Visuals::dark()),
+        _ => ctx.set_visuals(if ctx.system_theme() == Some(egui::Theme::Light) {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        }),
+    }
+}
+
+fn install_japanese_font(ctx: &egui::Context) {
+    #[cfg(target_os = "windows")]
+    const CANDIDATES: &[&str] = &[
+        r"C:\Windows\Fonts\YuGothR.ttc",
+        r"C:\Windows\Fonts\meiryo.ttc",
+    ];
+    #[cfg(target_os = "macos")]
+    const CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+        "/System/Library/Fonts/ヒラギノ丸ゴ ProN W4.ttc",
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+    ];
+
+    let Some((path, bytes)) = CANDIDATES
+        .iter()
+        .find_map(|path| fs::read(path).ok().map(|bytes| (*path, bytes)))
+    else {
+        eprintln!("Japanese font not found; Japanese text may not render correctly");
+        return;
+    };
+
+    let mut fonts = egui::FontDefinitions::default();
+    let name = "system-japanese".to_owned();
+    fonts
+        .font_data
+        .insert(name.clone(), egui::FontData::from_owned(bytes).into());
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push(name.clone());
+    }
+    ctx.set_fonts(fonts);
+    eprintln!("Loaded Japanese font: {path}");
+}

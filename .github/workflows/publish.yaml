@@ -1,0 +1,49 @@
+name: publish
+
+on:
+  push:
+    branches: [release]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            artifact: mihari-linux-x86_64
+            binary: target/release/mihari
+          - os: windows-latest
+            artifact: mihari-windows-x86_64
+            binary: target/release/mihari.exe
+          - os: macos-latest
+            artifact: mihari-macos-aarch64
+            binary: target/aarch64-apple-darwin/release/mihari
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            artifact: mihari-macos-x86_64
+            binary: target/x86_64-apple-darwin/release/mihari
+            target: x86_64-apple-darwin
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Build
+        shell: bash
+        run: cargo build --release ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.binary }}

@@ -9,7 +9,7 @@ use config::{Config, Storage};
 fn main() -> eframe::Result<()> {
     let config_path = Config::path();
     let config = Config::load(config_path.clone());
-    let viewport = eframe::egui::ViewportBuilder::default()
+    let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("mihari")
         .with_inner_size([244.0, 224.0])
         .with_min_inner_size([200.0, 128.0])
@@ -21,6 +21,13 @@ fn main() -> eframe::Result<()> {
         } else {
             eframe::egui::WindowLevel::Normal
         });
+
+    #[cfg(target_os = "linux")]
+    {
+        // egui/winit の taskbar=false は Windows 専用なので、X11では
+        // タスクバーに載らない小さな常駐ツール向けの Utility を指定する。
+        viewport = viewport.with_window_type(eframe::egui::X11WindowType::Utility);
+    }
 
     let mut native_options = eframe::NativeOptions {
         viewport,

@@ -1902,12 +1902,14 @@ dependencies = [
  "eframe",
  "image",
  "palette",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "sysinfo",
  "systemstat",
  "tray-icon",
  "winit",
+ "x11rb",
 ]
 
 [[package]]

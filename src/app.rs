@@ -73,6 +73,11 @@ pub struct MihariApp {
 
 impl MihariApp {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config, config_path: PathBuf) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = set_x11_skip_taskbar(cc) {
+            eprintln!("Failed to set X11 skip-taskbar hint: {error}");
+        }
+
         install_japanese_font(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, config.window.theme.as_deref());
 
@@ -380,6 +385,44 @@ fn create_tray_icon() -> Result<TrayIcon, Box<dyn std::error::Error>> {
 fn show_main_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+#[cfg(target_os = "linux")]
+fn set_x11_skip_taskbar(
+    context: &eframe::CreationContext<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{AtomEnum, ConnectionExt, PropMode},
+        wrapper::ConnectionExt as _,
+    };
+
+    let window = match context.window_handle()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => handle.window as u32,
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        _ => return Ok(()),
+    };
+
+    let (connection, _) = x11rb::connect(None)?;
+    let state = connection
+        .intern_atom(false, b"_NET_WM_STATE")?
+        .reply()?
+        .atom;
+    let skip_taskbar = connection
+        .intern_atom(false, b"_NET_WM_STATE_SKIP_TASKBAR")?
+        .reply()?
+        .atom;
+
+    connection.change_property32(
+        PropMode::APPEND,
+        window,
+        state,
+        AtomEnum::ATOM,
+        &[skip_taskbar],
+    )?;
+    connection.flush()?;
+    Ok(())
 }
 
 fn monitor_row(

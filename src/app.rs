@@ -21,6 +21,10 @@ use crate::{
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use palette::{Clamp, FromColor, Oklch, Srgb};
 use sysinfo::{MemoryRefreshKind, RefreshKind};
+use tray_icon::{
+    menu::{Menu, MenuEvent, MenuItem},
+    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
 
 const HISTORY_LENGTH: usize = 60;
 
@@ -63,6 +67,8 @@ pub struct MihariApp {
     memory: History,
     swap: History,
     current: Option<Sample>,
+    _tray_icon: Option<TrayIcon>,
+    quitting: bool,
 }
 
 impl MihariApp {
@@ -74,6 +80,13 @@ impl MihariApp {
         let running = Arc::new(AtomicBool::new(true));
         let worker_running = running.clone();
         let interval = config.monitor.update_interval.max(100);
+        let tray_icon = match create_tray_icon() {
+            Ok(icon) => Some(icon),
+            Err(error) => {
+                eprintln!("Failed to create tray icon: {error}");
+                None
+            }
+        };
         let cpu_count = thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1);
@@ -112,6 +125,34 @@ impl MihariApp {
             memory: History::new(1),
             swap: History::new(1),
             current: None,
+            _tray_icon: tray_icon,
+            quitting: false,
+        }
+    }
+
+    fn handle_tray_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                show_main_window(ctx);
+            }
+        }
+
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            match event.id.as_ref() {
+                "show" => show_main_window(ctx),
+                "quit" => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -178,6 +219,7 @@ impl MihariApp {
         ui.separator();
 
         if ui.button("終了").clicked() {
+            self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -186,7 +228,13 @@ impl MihariApp {
 impl eframe::App for MihariApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_samples();
+        self.handle_tray_events(ctx);
         ctx.request_repaint_after(Duration::from_millis(100));
+
+        if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
@@ -309,6 +357,29 @@ impl Drop for MihariApp {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
     }
+}
+
+fn create_tray_icon() -> Result<TrayIcon, Box<dyn std::error::Error>> {
+    let image = image::load_from_memory(include_bytes!("../icons/icon.png"))?.into_rgba8();
+    let (width, height) = (image.width(), image.height());
+    let icon = tray_icon::Icon::from_rgba(image.into_raw(), width, height)?;
+
+    let menu = Menu::new();
+    let show = MenuItem::with_id("show", "表示", true, None);
+    let quit = MenuItem::with_id("quit", "終了", true, None);
+    menu.append_items(&[&show, &quit])?;
+
+    Ok(TrayIconBuilder::new()
+        .with_tooltip("mihari")
+        .with_icon(icon)
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .build()?)
+}
+
+fn show_main_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
 fn monitor_row(

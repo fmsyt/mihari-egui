@@ -7,13 +7,6 @@ mod resource;
 use config::{Config, Storage};
 
 fn main() -> eframe::Result<()> {
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("WINIT_UNIX_BACKEND").is_none() {
-        // KDE Wayland ではネイティブのウィンドウドラッグ開始が不安定なため、
-        // デフォルトでは XWayland を使用する。明示指定があればそれを優先する。
-        std::env::set_var("WINIT_UNIX_BACKEND", "x11");
-    }
-
     let config_path = Config::path();
     let config = Config::load(config_path.clone());
     let viewport = eframe::egui::ViewportBuilder::default()
@@ -29,12 +22,22 @@ fn main() -> eframe::Result<()> {
             eframe::egui::WindowLevel::Normal
         });
 
+    let mut native_options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    #[cfg(target_os = "linux")]
+    if std::env::var("WINIT_UNIX_BACKEND").as_deref() != Ok("wayland") {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        native_options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_x11();
+        }));
+    }
+
     eframe::run_native(
         "mihari",
-        eframe::NativeOptions {
-            viewport,
-            ..Default::default()
-        },
+        native_options,
         Box::new(move |cc| Ok(Box::new(app::MihariApp::new(cc, config, config_path)))),
     )
 }

@@ -244,6 +244,16 @@ impl eframe::App for MihariApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
+                let resize_direction = if self.config.window.decoration {
+                    None
+                } else {
+                    ctx.pointer_hover_pos()
+                        .and_then(|pointer| resize_direction(ui.max_rect(), pointer, 6.0))
+                };
+                if let Some(direction) = resize_direction {
+                    ctx.set_cursor_icon(resize_cursor(direction));
+                }
+
                 #[cfg(target_os = "windows")]
                 let response = ui.interact(
                     ui.max_rect(),
@@ -254,11 +264,20 @@ impl eframe::App for MihariApp {
                 let response =
                     ui.interact(ui.max_rect(), ui.id().with("window-drag"), Sense::click());
 
+                let primary_pressed =
+                    ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary));
+                if primary_pressed {
+                    if let Some(direction) = resize_direction {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+                    }
+                }
+
                 #[cfg(target_os = "windows")]
-                let should_start_drag = response.drag_started_by(egui::PointerButton::Primary);
+                let should_start_drag = resize_direction.is_none()
+                    && response.drag_started_by(egui::PointerButton::Primary);
                 #[cfg(not(target_os = "windows"))]
-                let should_start_drag = ctx
-                    .input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
+                let should_start_drag = resize_direction.is_none()
+                    && primary_pressed
                     && ctx.rect_contains_pointer(ui.layer_id(), ui.max_rect());
 
                 if should_start_drag {
@@ -385,6 +404,46 @@ fn create_tray_icon() -> Result<TrayIcon, Box<dyn std::error::Error>> {
 fn show_main_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+fn resize_direction(rect: Rect, pointer: Pos2, margin: f32) -> Option<egui::ResizeDirection> {
+    if !rect.contains(pointer) {
+        return None;
+    }
+
+    let left = pointer.x - rect.left() <= margin;
+    let right = rect.right() - pointer.x <= margin;
+    let top = pointer.y - rect.top() <= margin;
+    let bottom = rect.bottom() - pointer.y <= margin;
+
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(egui::ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(egui::ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(egui::ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(egui::ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(egui::ResizeDirection::West),
+        (_, true, _, _) => Some(egui::ResizeDirection::East),
+        (_, _, true, _) => Some(egui::ResizeDirection::North),
+        (_, _, _, true) => Some(egui::ResizeDirection::South),
+        _ => None,
+    }
+}
+
+fn resize_cursor(direction: egui::ResizeDirection) -> egui::CursorIcon {
+    match direction {
+        egui::ResizeDirection::North | egui::ResizeDirection::South => {
+            egui::CursorIcon::ResizeVertical
+        }
+        egui::ResizeDirection::East | egui::ResizeDirection::West => {
+            egui::CursorIcon::ResizeHorizontal
+        }
+        egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+            egui::CursorIcon::ResizeNeSw
+        }
+        egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+            egui::CursorIcon::ResizeNwSe
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

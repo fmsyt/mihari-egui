@@ -31,6 +31,9 @@ fn main() -> eframe::Result<()> {
 
     let mut native_options = eframe::NativeOptions {
         viewport,
+        // X11で高速リサイズした際、vsync待ちでGLサーフェスの更新が遅れて
+        // 新しく広がった領域が黒く残るのを防ぐ。
+        vsync: false,
         ..Default::default()
     };
 

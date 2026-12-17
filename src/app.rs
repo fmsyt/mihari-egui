@@ -69,6 +69,7 @@ pub struct MihariApp {
     current: Option<Sample>,
     _tray_icon: Option<TrayIcon>,
     quitting: bool,
+    initial_window_level_applied: bool,
 }
 
 impl MihariApp {
@@ -132,6 +133,7 @@ impl MihariApp {
             current: None,
             _tray_icon: tray_icon,
             quitting: false,
+            initial_window_level_applied: false,
         }
     }
 
@@ -245,6 +247,16 @@ impl eframe::App for MihariApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.initial_window_level_applied {
+            let level = if self.config.window.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            self.initial_window_level_applied = true;
+        }
+
         self.receive_samples();
         self.handle_tray_events(ctx);
         ctx.request_repaint_after(Duration::from_millis(100));

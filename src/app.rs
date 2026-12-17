@@ -566,6 +566,7 @@ fn panel(ui: &mut egui::Ui, size: Vec2, add: impl FnOnce(&mut egui::Ui)) -> egui
 
 fn draw_chart(ui: &egui::Ui, rect: Rect, history: &History) {
     ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
+    let rect = rect.shrink(4.0);
     let grid = ui
         .visuals()
         .widgets

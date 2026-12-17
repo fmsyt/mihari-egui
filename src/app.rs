@@ -231,8 +231,17 @@ impl MihariApp {
 }
 
 impl eframe::App for MihariApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        Color32::TRANSPARENT.to_normalized_gamma_f32()
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        let color = if self.config.window.decoration {
+            if visuals.dark_mode {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            }
+        } else {
+            Color32::TRANSPARENT
+        };
+        color.to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

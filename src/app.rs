@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     path::PathBuf,
     sync::{
@@ -8,7 +8,7 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -27,11 +27,23 @@ use tray_icon::{
 };
 
 const HISTORY_LENGTH: usize = 60;
+const DISK_BASE_SCALE_MBPS: f32 = 100.0;
+
+const DISK_READ_COLOR: Color32 = Color32::from_rgb(75, 175, 255);
+const DISK_WRITE_COLOR: Color32 = Color32::from_rgb(255, 145, 75);
 
 struct Sample {
     cpu: Vec<CPUState>,
     memory: MemoryState,
     swap: SwapState,
+    disks: Vec<DiskSample>,
+}
+
+struct DiskSample {
+    id: String,
+    name: String,
+    read_mbps: f32,
+    write_mbps: f32,
 }
 
 struct History {
@@ -53,8 +65,38 @@ impl History {
                 self.lines.push(VecDeque::from(vec![0.0; HISTORY_LENGTH]));
             }
             self.lines[index].pop_front();
-            self.lines[index].push_back(value.clamp(0.0, 100.0));
+            self.lines[index].push_back(value.max(0.0));
         }
+    }
+
+    fn maximum(&self) -> f32 {
+        self.lines
+            .iter()
+            .flat_map(|line| line.iter().copied())
+            .fold(0.0, f32::max)
+    }
+}
+
+struct DiskHistory {
+    id: String,
+    name: String,
+    history: History,
+}
+
+impl DiskHistory {
+    fn new(sample: &DiskSample) -> Self {
+        let mut history = History::new(2);
+        history.push([sample.read_mbps, sample.write_mbps]);
+        Self {
+            id: sample.id.clone(),
+            name: sample.name.clone(),
+            history,
+        }
+    }
+
+    fn update(&mut self, sample: &DiskSample) {
+        self.name.clone_from(&sample.name);
+        self.history.push([sample.read_mbps, sample.write_mbps]);
     }
 }
 
@@ -66,6 +108,7 @@ pub struct MihariApp {
     cpu: History,
     memory: History,
     swap: History,
+    disks: Vec<DiskHistory>,
     current: Option<Sample>,
     _tray_icon: Option<TrayIcon>,
     quitting: bool,
@@ -99,6 +142,10 @@ impl MihariApp {
             .unwrap_or(1);
 
         thread::spawn(move || {
+            let mut disks = sysinfo::Disks::new_with_refreshed_list();
+            let mut previous_disk_ids: HashSet<String> = disks.iter().map(disk_identity).collect();
+            let mut last_disk_refresh = Instant::now();
+
             while worker_running.load(Ordering::Relaxed) {
                 let cpu = match measure_cpu_state(interval) {
                     Ok(value) => value,
@@ -109,13 +156,50 @@ impl MihariApp {
                     }
                 };
                 let mut system = sysinfo::System::new_with_specifics(
-                    RefreshKind::new().with_memory(MemoryRefreshKind::everything()),
+                    RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
                 );
                 system.refresh_memory();
+                disks.refresh(true);
+                let now = Instant::now();
+                let elapsed = now
+                    .duration_since(last_disk_refresh)
+                    .as_secs_f64()
+                    .max(0.001);
+                last_disk_refresh = now;
+                let current_disk_ids: HashSet<String> = disks.iter().map(disk_identity).collect();
+                let mut sampled_disk_ids = HashSet::new();
+                let disk_samples = disks
+                    .iter()
+                    .filter_map(|disk| {
+                        let id = disk_identity(disk);
+                        if !sampled_disk_ids.insert(id.clone()) {
+                            return None;
+                        }
+                        let name = id.clone();
+                        let usage = disk.usage();
+                        let (read_mbps, write_mbps) = if previous_disk_ids.contains(&id) {
+                            (
+                                usage.read_bytes as f64 / elapsed / 1_000_000.0,
+                                usage.written_bytes as f64 / elapsed / 1_000_000.0,
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+
+                        Some(DiskSample {
+                            id,
+                            name,
+                            read_mbps: read_mbps as f32,
+                            write_mbps: write_mbps as f32,
+                        })
+                    })
+                    .collect();
+                previous_disk_ids = current_disk_ids;
                 let sample = Sample {
                     cpu,
                     memory: measure_memory_state(&system),
                     swap: measure_swap_state(&system),
+                    disks: disk_samples,
                 };
                 if tx.send(sample).is_err() {
                     break;
@@ -131,6 +215,7 @@ impl MihariApp {
             cpu: History::new(cpu_count),
             memory: History::new(1),
             swap: History::new(1),
+            disks: Vec::new(),
             current: None,
             _tray_icon: tray_icon,
             quitting: false,
@@ -173,6 +258,15 @@ impl MihariApp {
                 .push([percentage(sample.memory.used, sample.memory.total)]);
             self.swap
                 .push([percentage(sample.swap.used, sample.swap.total)]);
+            self.disks
+                .retain(|history| sample.disks.iter().any(|disk| disk.id == history.id));
+            for disk in &sample.disks {
+                if let Some(history) = self.disks.iter_mut().find(|history| history.id == disk.id) {
+                    history.update(disk);
+                } else {
+                    self.disks.push(DiskHistory::new(disk));
+                }
+            }
             self.current = Some(sample);
         }
     }
@@ -274,6 +368,9 @@ impl MihariApp {
                 config_changed |= ui
                     .checkbox(&mut self.config.monitor.resource.swap.show, "Swap")
                     .changed();
+                config_changed |= ui
+                    .checkbox(&mut self.config.monitor.resource.disk.show, "ディスク I/O")
+                    .changed();
             });
         });
 
@@ -362,15 +459,22 @@ impl eframe::App for MihariApp {
                 }
                 response.context_menu(|ui| self.context_menu(ui, ctx));
 
+                let disk_rows = if self.config.monitor.resource.disk.show {
+                    self.disks.len()
+                } else {
+                    0
+                };
                 let rows = usize::from(self.config.monitor.resource.cpu.show)
                     + usize::from(self.config.monitor.resource.memory.show)
-                    + usize::from(self.config.monitor.resource.swap.show);
+                    + usize::from(self.config.monitor.resource.swap.show)
+                    + disk_rows;
                 if rows == 0 {
                     return;
                 }
                 let gap = 4.0;
-                let height =
-                    (ui.available_height() - gap * rows.saturating_sub(1) as f32) / rows as f32;
+                let height = ((ui.available_height() - gap * rows.saturating_sub(1) as f32)
+                    / rows as f32)
+                    .max(1.0);
 
                 if self.config.monitor.resource.cpu.show {
                     let value = self.current.as_ref().and_then(|s| {
@@ -455,6 +559,23 @@ impl eframe::App for MihariApp {
                         &self.swap,
                         height,
                     );
+                }
+                if self.config.monitor.resource.disk.show {
+                    for (index, disk) in self.disks.iter().enumerate() {
+                        if self.config.monitor.resource.cpu.show
+                            || self.config.monitor.resource.memory.show
+                            || self.config.monitor.resource.swap.show
+                            || index > 0
+                        {
+                            ui.add_space(gap);
+                        }
+
+                        let current = self.current.as_ref().and_then(|sample| {
+                            sample.disks.iter().find(|sample| sample.id == disk.id)
+                        });
+                        let max_mbps = disk.history.maximum().max(DISK_BASE_SCALE_MBPS);
+                        monitor_disk_row(ui, &disk.name, current, &disk.history, height, max_mbps);
+                    }
                 }
             });
 
@@ -612,12 +733,82 @@ fn monitor_row(
     }
 }
 
+fn monitor_disk_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    current: Option<&DiskSample>,
+    history: &History,
+    height: f32,
+    max_mbps: f32,
+) {
+    let read_mbps = current.map_or(0.0, |disk| disk.read_mbps);
+    let write_mbps = current.map_or(0.0, |disk| disk.write_mbps);
+    let tooltip = current.map(|disk| {
+        format!(
+            "{}\n読み込み: {:.2} MB/s\n書き込み: {:.2} MB/s\nプロット上限: {:.0} MB/s",
+            disk.name, disk.read_mbps, disk.write_mbps, max_mbps
+        )
+    });
+    let row = ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            panel(ui, Vec2::new(88.0, height), |ui| {
+                if height >= 36.0 {
+                    ui.add(egui::Label::new(egui::RichText::new(label).small()).truncate());
+                }
+            });
+            ui.add_space(4.0);
+            panel(ui, Vec2::new(48.0, height), |ui| {
+                if height >= 36.0 {
+                    ui.label(
+                        egui::RichText::new(format!("R {read_mbps:.1}"))
+                            .small()
+                            .color(DISK_READ_COLOR),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("W {write_mbps:.1}"))
+                            .small()
+                            .color(DISK_WRITE_COLOR),
+                    );
+                    if height >= 54.0 {
+                        ui.small("MB/s");
+                    }
+                } else {
+                    ui.small(format!("{read_mbps:.1}/{write_mbps:.1}"));
+                }
+            });
+            ui.add_space(4.0);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+            draw_disk_chart(ui, rect, history, max_mbps);
+        },
+    );
+    if let Some(text) = tooltip {
+        if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+            if row.response.rect.contains(pointer) {
+                egui::Area::new(ui.id().with(("disk-tooltip", label)))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(pointer + Vec2::new(12.0, 12.0))
+                    .interactable(false)
+                    .constrain(true)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.label(text);
+                        });
+                    });
+            }
+        }
+    }
+}
+
 fn panel(ui: &mut egui::Ui, size: Vec2, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
+    let margin = (size.x.min(size.y) * 0.12).min(8.0);
     ui.scope_builder(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink(8.0))
+            .max_rect(rect.shrink(margin))
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
         add,
     );
@@ -625,8 +816,29 @@ fn panel(ui: &mut egui::Ui, size: Vec2, add: impl FnOnce(&mut egui::Ui)) -> egui
 }
 
 fn draw_chart(ui: &egui::Ui, rect: Rect, history: &History) {
+    draw_chart_scaled(ui, rect, history, 100.0, color_for);
+}
+
+fn draw_disk_chart(ui: &egui::Ui, rect: Rect, history: &History, max_mbps: f32) {
+    draw_chart_scaled(ui, rect, history, max_mbps, |index, _| {
+        if index == 0 {
+            DISK_READ_COLOR
+        } else {
+            DISK_WRITE_COLOR
+        }
+    });
+}
+
+fn draw_chart_scaled(
+    ui: &egui::Ui,
+    rect: Rect,
+    history: &History,
+    max_value: f32,
+    line_color: impl Fn(usize, usize) -> Color32,
+) {
     ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
-    let rect = rect.shrink(4.0);
+    let padding = (rect.width().min(rect.height()) * 0.25).min(4.0);
+    let rect = rect.shrink(padding);
     let grid = ui
         .visuals()
         .widgets
@@ -650,14 +862,14 @@ fn draw_chart(ui: &egui::Ui, rect: Rect, history: &History) {
         if values.len() < 2 {
             continue;
         }
-        let color = color_for(index, history.lines.len());
+        let color = line_color(index, history.lines.len());
         let points: Vec<Pos2> = values
             .iter()
             .enumerate()
             .map(|(i, value)| {
                 Pos2::new(
                     egui::lerp(rect.x_range(), i as f32 / (values.len() - 1) as f32),
-                    egui::lerp(rect.y_range(), 1.0 - value / 100.0),
+                    egui::lerp(rect.y_range(), 1.0 - value / max_value),
                 )
             })
             .collect();
@@ -691,6 +903,16 @@ fn color_for(index: usize, total: usize) -> Color32 {
         (rgb.blue * 255.0).round() as u8,
     )
 }
+
+fn disk_identity(disk: &sysinfo::Disk) -> String {
+    let name = disk.name().to_string_lossy();
+    if name.is_empty() {
+        disk.mount_point().to_string_lossy().into_owned()
+    } else {
+        name.into_owned()
+    }
+}
+
 fn percentage(used: u64, total: u64) -> f32 {
     if total == 0 {
         0.0

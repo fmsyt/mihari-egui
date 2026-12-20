@@ -47,6 +47,7 @@ pub struct MonitorResourceConfig {
     pub cpu: CpuConfig,
     pub memory: MemoryConfig,
     pub swap: SwapConfig,
+    pub disk: DiskConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -70,6 +71,12 @@ pub struct MemoryConfig {
 pub struct SwapConfig {
     pub show: bool,
     pub label: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiskConfig {
+    pub show: bool,
 }
 
 impl Default for Config {
@@ -107,6 +114,7 @@ impl Default for MonitorResourceConfig {
             cpu: CpuConfig::default(),
             memory: MemoryConfig::default(),
             swap: SwapConfig::default(),
+            disk: DiskConfig::default(),
         }
     }
 }
@@ -137,6 +145,12 @@ impl Default for SwapConfig {
             show: true,
             label: Some("Swap".to_string()),
         }
+    }
+}
+
+impl Default for DiskConfig {
+    fn default() -> Self {
+        Self { show: true }
     }
 }
 

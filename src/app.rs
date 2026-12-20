@@ -70,6 +70,7 @@ pub struct MihariApp {
     _tray_icon: Option<TrayIcon>,
     quitting: bool,
     initial_window_level_applied: bool,
+    settings_open: bool,
 }
 
 impl MihariApp {
@@ -134,6 +135,7 @@ impl MihariApp {
             _tray_icon: tray_icon,
             quitting: false,
             initial_window_level_applied: false,
+            settings_open: false,
         }
     }
 
@@ -225,9 +227,59 @@ impl MihariApp {
 
         ui.separator();
 
+        if ui.button("設定...").clicked() {
+            self.settings_open = true;
+            ui.close_menu();
+        }
+
+        ui.separator();
+
         if ui.button("終了").clicked() {
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn show_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+
+        let viewport_id = egui::ViewportId::from_hash_of("mihari-settings");
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("mihari 設定")
+            .with_inner_size([280.0, 180.0])
+            .with_min_inner_size([240.0, 150.0]);
+
+        let mut config_changed = false;
+        ctx.show_viewport_immediate(viewport_id, viewport, |ctx, _class| {
+            if ctx.input(|input| input.viewport().close_requested()) {
+                self.settings_open = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("表示する項目");
+                ui.separator();
+                config_changed |= ui
+                    .checkbox(&mut self.config.monitor.resource.cpu.show, "CPU")
+                    .changed();
+                config_changed |= ui
+                    .checkbox(
+                        &mut self.config.monitor.resource.memory.show,
+                        "メモリ（RAM）",
+                    )
+                    .changed();
+                config_changed |= ui
+                    .checkbox(&mut self.config.monitor.resource.swap.show, "Swap")
+                    .changed();
+            });
+        });
+
+        if config_changed {
+            self.save_config();
+            ctx.request_repaint();
         }
     }
 }
@@ -343,7 +395,6 @@ impl eframe::App for MihariApp {
                         &self.cpu,
                         height,
                     );
-                    ui.add_space(gap);
                 }
                 if self.config.monitor.resource.memory.show {
                     let value = self
@@ -356,6 +407,9 @@ impl eframe::App for MihariApp {
                         .as_ref()
                         .map(|s| bytes_tooltip(s.memory.used, s.memory.total));
 
+                    if self.config.monitor.resource.cpu.show {
+                        ui.add_space(gap);
+                    }
                     monitor_row(
                         ui,
                         self.config
@@ -370,7 +424,6 @@ impl eframe::App for MihariApp {
                         &self.memory,
                         height,
                     );
-                    ui.add_space(gap);
                 }
                 if self.config.monitor.resource.swap.show {
                     let value = self
@@ -383,6 +436,11 @@ impl eframe::App for MihariApp {
                         .as_ref()
                         .map(|s| bytes_tooltip(s.swap.used, s.swap.total));
 
+                    if self.config.monitor.resource.cpu.show
+                        || self.config.monitor.resource.memory.show
+                    {
+                        ui.add_space(gap);
+                    }
                     monitor_row(
                         ui,
                         self.config
@@ -399,6 +457,8 @@ impl eframe::App for MihariApp {
                     );
                 }
             });
+
+        self.show_settings_window(ctx);
     }
 }
 

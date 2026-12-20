@@ -15,6 +15,22 @@ pub struct WindowConfig {
     pub always_on_top: bool,
     pub decoration: bool,
     pub theme: Option<String>,
+    /// Linux のウィンドウバックエンド。Windows / macOS では無視される。
+    pub backend: Backend,
+}
+
+/// Linux で使う表示サーババックエンド。`config.json` では "auto" / "x11" / "wayland"。
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// 既定。X11 を選ぶ（Wayland セッションでは XWayland 経由）。
+    /// `WINIT_UNIX_BACKEND=wayland` が設定されているときだけ Wayland ネイティブになる。
+    #[default]
+    Auto,
+    /// X11 固定。Wayland セッションでも XWayland 経由になり、タスクバー非表示のヒントが効く。
+    X11,
+    /// Wayland ネイティブ。ドラッグ・リサイズは通るが、タスクバー非表示のヒントは効かない。
+    Wayland,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -71,6 +87,7 @@ impl Default for WindowConfig {
             always_on_top: true,
             decoration: false,
             theme: None,
+            backend: Backend::default(),
         }
     }
 }

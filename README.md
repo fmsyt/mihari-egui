@@ -12,4 +12,4 @@ cargo run
 
 ウィンドウはタスクバーへ表示せず、システムトレイに常駐します。トレイアイコンの左クリックまたは「表示」でウィンドウを前面へ戻せます。ウィンドウを閉じた場合はトレイへ格納され、終了はトレイまたは右クリックメニューの「終了」から行います。
 
-Linux ではウィンドウドラッグを安定させるため、既定で X11/XWayland バックエンドを使用します。Wayland を明示的に使用する場合は `WINIT_UNIX_BACKEND=wayland cargo run` で起動できます。
+Linux では既定で X11/XWayland バックエンドを使用します（タスクバー非表示のヒントが X11 専用なため）。Wayland ネイティブで起動するには `config.json` の `window.backend` に `"wayland"` を指定します（この場合、KDE のタスクバーにアイコンが表示されます）。`backend` が `"auto"` のときは `WINIT_UNIX_BACKEND=wayland` でも切り替えできます。
